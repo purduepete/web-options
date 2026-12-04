@@ -55,23 +55,6 @@ const FIRST_SIGNAL = `
    FROM public.vader_contract v LEFT JOIN public.vader_signal g ON g.contract_key=v.contract_key
    WHERE ${VADER_MATCH}`;
 
-// One row per contract per signal date, as Live Signals lists them. A contract never
-// signaled falls back to a single row on the date it was first seen.
-const EACH_SIGNAL = `
-   SELECT g.report_date::text AS added,
-          (array_agg(lower(g.tier) ORDER BY lower(g.tier)) FILTER (WHERE g.tier IS NOT NULL))[1] AS tier,
-          array_agg(DISTINCT lower(g.tier)) FILTER (WHERE g.tier IS NOT NULL) AS tiers,
-          bool_or(g.is_top_pick) AS top_pick
-   FROM public.vader_contract v JOIN public.vader_signal g ON g.contract_key=v.contract_key
-   WHERE ${VADER_MATCH} AND g.report_date IS NOT NULL
-   GROUP BY g.report_date
-   UNION ALL
-   SELECT min(v.first_seen)::text, NULL, NULL, false
-   FROM public.vader_contract v
-   WHERE ${VADER_MATCH}
-   HAVING count(*) > 0 AND NOT bool_or(EXISTS (SELECT 1 FROM public.vader_signal g
-            WHERE g.contract_key=v.contract_key AND g.report_date IS NOT NULL))`;
-
 const contractColumns = (signals: string) => `e.contract_key,e.symbol,e.expiration::text,e.strike,
  s.added,s.tier,s.tiers,s.top_pick,u.underlying_price,u.underlying_at,
  CASE WHEN b.entry_mark_per_share > 0 THEN
@@ -102,6 +85,113 @@ const contractColumns = (signals: string) => `e.contract_key,e.symbol,e.expirati
    ORDER BY r.scheduled_at DESC,r.id DESC LIMIT 1
  ) m ON true`;
 
+// One row per contract per signal date, as Live Signals lists them. A contract never
+// signaled falls back to a single row on the date it was first seen. Each VADER row's
+// broker key is computed once, and the symbol filter runs before eligibility so a
+// filtered search never probes option_capture_owner (over a million rows) beyond its
+// own symbols. The mapped check comes first because it settles nearly every contract.
+const MAPPED = `
+WITH mapped AS MATERIALIZED (
+ SELECT v.contract_key AS vader_key, v.expiration, v.strike, v.first_seen,
+        CASE WHEN v.symbol IN ('BRK-B','BRK.B','BRKB') THEN 'BRKB' ELSE v.symbol END AS symbol,
+        CASE WHEN v.symbol IN ('BRK-B','BRK.B','BRKB')
+             THEN 'BRKB  ' || substring(v.occ_symbol FROM 7) ELSE v.occ_symbol END AS broker_key
+ FROM public.vader_contract v
+)`;
+
+const IS_ELIGIBLE = `(EXISTS (SELECT 1 FROM mapped m WHERE m.broker_key=c.contract_key AND m.symbol=c.symbol
+              AND m.expiration=c.expiration AND m.strike=c.strike)
+   OR EXISTS (SELECT 1 FROM public.option_owner o WHERE o.contract_key=c.contract_key
+              AND o.source_kind IN ('signal','vader_contract'))
+   OR EXISTS (SELECT 1 FROM public.option_capture_owner o WHERE o.contract_key=c.contract_key
+              AND o.source_kind IN ('signal','vader_contract')))`;
+
+// Every signal date for every contract at once, keyed by broker key so BRK aliases merge.
+const SIGNALS = `, signals AS (
+ SELECT m.broker_key, g.report_date::text AS added,
+        (array_agg(lower(g.tier) ORDER BY lower(g.tier)) FILTER (WHERE g.tier IS NOT NULL))[1] AS tier,
+        array_agg(DISTINCT lower(g.tier)) FILTER (WHERE g.tier IS NOT NULL) AS tiers,
+        bool_or(g.is_top_pick) AS top_pick,
+        array_agg(DISTINCT m.vader_key) AS vader_keys
+ FROM mapped m JOIN public.vader_signal g ON g.contract_key=m.vader_key
+ WHERE g.report_date IS NOT NULL
+ GROUP BY m.broker_key, g.report_date
+ UNION ALL
+ SELECT m.broker_key, min(m.first_seen)::text, NULL, NULL, false, NULL
+ FROM mapped m
+ GROUP BY m.broker_key
+ HAVING NOT bool_or(EXISTS (SELECT 1 FROM public.vader_signal g
+          WHERE g.contract_key=m.vader_key AND g.report_date IS NOT NULL))
+)`;
+
+const SEARCH_ORDER = `l.added DESC NULLS LAST,
+   CASE WHEN l.top_pick THEN 0 WHEN l.tier='conservative' THEN 1 WHEN l.tier='balanced' THEN 2
+        WHEN l.tier='aggressive' THEN 3 ELSE 4 END,
+   l.expiration,l.symbol,l.strike,l.contract_key`;
+
+// Sort and page on the cheap signal columns, then price only the page's rows in one pass
+// over their quotes. Runs are numbered in (scheduled_at, id) order, so the highest number
+// is the latest run, and each winning quote is fetched back by its run.
+const SEARCH = `${MAPPED}, eligible AS (
+ SELECT c.contract_key, c.symbol, c.expiration, c.strike
+ FROM public.broker_contract c
+ WHERE c.symbol ILIKE $1 AND ${IS_ELIGIBLE}
+)${SIGNALS}, listed AS MATERIALIZED (
+ SELECT l.contract_key,l.symbol,l.expiration,l.strike,
+        s.added,s.tier,s.tiers,s.top_pick,s.vader_keys
+ FROM eligible l LEFT JOIN signals s ON s.broker_key=l.contract_key
+ ORDER BY s.added DESC NULLS LAST,
+   CASE WHEN s.top_pick THEN 0 WHEN s.tier='conservative' THEN 1 WHEN s.tier='balanced' THEN 2
+        WHEN s.tier='aggressive' THEN 3 ELSE 4 END,
+   l.expiration,l.symbol,l.strike,l.contract_key
+ OFFSET $2 LIMIT $3
+), runs AS MATERIALIZED (
+ SELECT r.id, r.session_date, r.scheduled_at, row_number() OVER (ORDER BY r.scheduled_at, r.id) AS seq
+ FROM public.option_collection_run r
+), quotes AS MATERIALIZED (
+ SELECT q.contract_key, q.underlying_price IS NOT NULL AS has_underlying,
+        q.price_status='ok' AND q.mark_per_share >= 0 AS has_mark,
+        r.session_date, r.scheduled_at, r.seq
+ FROM (SELECT DISTINCT contract_key, expiration FROM listed) k
+ JOIN public.broker_option_quote q ON q.contract_key=k.contract_key
+ JOIN runs r ON r.id=q.run_id AND r.session_date <= k.expiration
+), entries AS (
+ SELECT DISTINCT ON (l.contract_key, l.added) l.contract_key, l.added, g.entry_mark_per_share, g.captured_at
+ FROM listed l CROSS JOIN LATERAL unnest(l.vader_keys) k(vader_key)
+ JOIN public.history_signal_entry g ON g.contract_key=k.vader_key AND g.report_date=l.added::date
+ WHERE g.entry_mark_per_share IS NOT NULL
+ ORDER BY l.contract_key, l.added, g.captured_at ASC NULLS LAST, g.entry_mark_per_share, g.entry_delta
+), latest_underlying AS (
+ SELECT q.contract_key, max(q.seq) AS seq FROM quotes q WHERE q.has_underlying GROUP BY q.contract_key
+), latest_mark AS (
+ SELECT l.contract_key, l.added, max(q.seq) AS seq
+ FROM listed l
+ JOIN entries e ON e.contract_key=l.contract_key AND e.added=l.added AND e.entry_mark_per_share > 0
+ JOIN quotes q ON q.contract_key=l.contract_key
+ WHERE q.has_mark AND q.session_date >= l.added::date
+   AND q.scheduled_at >= COALESCE(e.captured_at, l.added::date::timestamp AT TIME ZONE 'America/Los_Angeles')
+   AND q.scheduled_at <= CURRENT_TIMESTAMP
+ GROUP BY l.contract_key, l.added
+)
+SELECT l.contract_key,l.symbol,l.expiration::text,l.strike,
+ l.added,l.tier,l.tiers,l.top_pick,uq.underlying_price,
+ COALESCE(uq.price_received_at, ur.scheduled_at) AS underlying_at,
+ CASE WHEN e.entry_mark_per_share > 0 THEN
+   (e.entry_mark_per_share - mq.mark_per_share) / e.entry_mark_per_share * 100
+ END AS captured_percent
+FROM listed l
+LEFT JOIN entries e ON e.contract_key=l.contract_key AND e.added=l.added
+LEFT JOIN latest_underlying lu ON lu.contract_key=l.contract_key
+LEFT JOIN runs ur ON ur.seq=lu.seq
+LEFT JOIN public.broker_option_quote uq ON uq.run_id=ur.id AND uq.contract_key=l.contract_key
+LEFT JOIN latest_mark lm ON lm.contract_key=l.contract_key AND lm.added=l.added
+LEFT JOIN runs mr ON mr.seq=lm.seq
+LEFT JOIN public.broker_option_quote mq ON mq.run_id=mr.id AND mq.contract_key=l.contract_key
+ORDER BY ${SEARCH_ORDER}`;
+
+const UNMAPPED = `${MAPPED}
+SELECT count(*) FROM mapped v WHERE NOT EXISTS (
+ SELECT 1 FROM public.broker_contract c WHERE c.contract_key=v.broker_key AND ${IS_ELIGIBLE})`;
 function contract(row: ContractRow): HistoryContract {
     return {
         key: row.contract_key,
@@ -125,22 +215,8 @@ export async function searchContracts(
     limit: number
 ): Promise<ContractSearchResponse> {
     return withHistory(config, async (db) => {
-        const rows = await db.query<ContractRow>(
-            `${CONTRACTS} SELECT ${contractColumns(EACH_SIGNAL)}
-             WHERE e.symbol ILIKE $1
-             ORDER BY s.added DESC NULLS LAST,
-               CASE WHEN s.top_pick THEN 0 WHEN s.tier='conservative' THEN 1 WHEN s.tier='balanced' THEN 2
-                    WHEN s.tier='aggressive' THEN 3 ELSE 4 END,
-               e.expiration,e.symbol,e.strike,e.contract_key
-             OFFSET $2 LIMIT $3`,
-            [`${query}%`, offset, limit + 1]
-        );
-        const unmapped = await db.query<{ count: string }>(
-            `${CONTRACTS} SELECT count(*) FROM public.vader_contract v WHERE NOT EXISTS (
-               SELECT 1 FROM eligible e WHERE
-               (CASE WHEN v.symbol IN ('BRK-B','BRK.B','BRKB') THEN 'BRKB  ' ||
-                 substring(v.occ_symbol FROM 7) ELSE v.occ_symbol END)=e.contract_key)`
-        );
+        const rows = await db.query<ContractRow>(SEARCH, [`${query}%`, offset, limit + 1]);
+        const unmapped = await db.query<{ count: string }>(UNMAPPED);
         return {
             items: rows.rows.slice(0, limit).map(contract),
             hasMore: rows.rows.length > limit,

@@ -110,7 +110,12 @@ export function createHistoryRouter(config: AppConfig): Router {
                 });
                 return;
             }
-            console.error('[history] request failed:', error instanceof Error ? error.name : 'unknown');
+            const code = error instanceof Error ? (error as Error & { code?: unknown }).code : undefined;
+            console.error(
+                '[history] request failed:',
+                error instanceof Error ? error.name : 'unknown',
+                ...(typeof code === 'string' ? [`code=${code}`] : [])
+            );
             res.status(503).json({
                 error: 'Contract history is unavailable. Retry after checking the history service.',
                 code: 'history_unavailable',

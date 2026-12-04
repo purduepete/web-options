@@ -34,14 +34,20 @@ describe('history contract captured percentages', () => {
             const result = await searchContracts({} as AppConfig, '', 0, 100);
             expect(result.items[0]?.capturedPercent).toBe(value === null ? null : Number(value));
             const sql = query.mock.calls[0]![0] as string;
-            expect(sql).toContain('g.report_date=s.added::date');
-            expect(sql).toContain('b.entry_mark_per_share > 0');
-            expect(sql).toContain('(b.entry_mark_per_share - m.mark_per_share) / b.entry_mark_per_share * 100');
+            expect(sql).toContain('g.report_date=l.added::date');
+            expect(sql).toContain('e.entry_mark_per_share > 0');
+            expect(sql).toContain('(e.entry_mark_per_share - mq.mark_per_share) / e.entry_mark_per_share * 100');
             expect(sql).toContain("q.price_status='ok' AND q.mark_per_share >= 0");
-            expect(sql).toContain('r.session_date BETWEEN s.added::date AND e.expiration');
-            expect(sql).toContain('r.scheduled_at >= COALESCE(b.captured_at');
-            expect(sql).toContain('r.scheduled_at <= CURRENT_TIMESTAMP');
-            expect(sql).toContain('ORDER BY r.scheduled_at DESC,r.id DESC LIMIT 1');
+            expect(sql).toContain('r.session_date <= k.expiration');
+            expect(sql).toContain('q.session_date >= l.added::date');
+            expect(sql).toContain('q.scheduled_at >= COALESCE(e.captured_at');
+            expect(sql).toContain('q.scheduled_at <= CURRENT_TIMESTAMP');
+            expect(sql).toContain('row_number() OVER (ORDER BY r.scheduled_at, r.id)');
+            // The page is cut before any quote lookup, so an empty search prices only one page.
+            expect(sql.indexOf('OFFSET $2 LIMIT $3')).toBeLessThan(sql.indexOf('broker_option_quote'));
+            // The symbol filter runs before the capture-owner probe, so a filtered search stays narrow.
+            expect(sql.indexOf('c.symbol ILIKE $1')).toBeLessThan(sql.indexOf('option_capture_owner'));
+            expect(query.mock.calls[0]![1]).toEqual(['%', 0, 101]);
         }
     );
 });
