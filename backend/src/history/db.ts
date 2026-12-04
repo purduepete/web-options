@@ -19,7 +19,9 @@ export async function withHistory<T>(config: AppConfig, work: (client: PoolClien
             max: 3,
             connectionTimeoutMillis: 5000,
             idleTimeoutMillis: 30000,
-            options: '-c default_transaction_read_only=on -c statement_timeout=10000 -c timezone=UTC',
+            // A full contract page costs enough for the planner to JIT-compile it, which
+            // takes over a second each time and saves nothing on these short reads.
+            options: '-c default_transaction_read_only=on -c statement_timeout=10000 -c timezone=UTC -c jit=off',
         });
         pool.on('error', reportPoolError);
     }

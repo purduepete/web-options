@@ -36,7 +36,9 @@ describe('history contract captured percentages', () => {
             const sql = query.mock.calls[0]![0] as string;
             expect(sql).toContain('g.report_date=l.added::date');
             expect(sql).toContain('e.entry_mark_per_share > 0');
-            expect(sql).toContain('(e.entry_mark_per_share - mq.mark_per_share) / e.entry_mark_per_share * 100');
+            expect(sql).toContain(
+                '(e.entry_mark_per_share - COALESCE(mq.mark_per_share, mf.mark_per_share)) / e.entry_mark_per_share * 100'
+            );
             expect(sql).toContain("q.price_status='ok' AND q.mark_per_share >= 0");
             expect(sql).toContain('r.session_date <= k.expiration');
             expect(sql).toContain('q.session_date >= l.added::date');

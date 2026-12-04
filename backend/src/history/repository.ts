@@ -129,9 +129,12 @@ const SEARCH_ORDER = `l.added DESC NULLS LAST,
         WHEN l.tier='aggressive' THEN 3 ELSE 4 END,
    l.expiration,l.symbol,l.strike,l.contract_key`;
 
-// Sort and page on the cheap signal columns, then price only the page's rows in one pass
-// over their quotes. Runs are numbered in (scheduled_at, id) order, so the highest number
-// is the latest run, and each winning quote is fetched back by its run.
+// Sort and page on the cheap signal columns, then price only the page's rows. Runs are
+// numbered in (scheduled_at, id) order. The latest run holding a quote for the contract
+// comes from the (contract_key, run_id) index alone, without reading quote rows; that one
+// quote is then fetched, and only when it lacks the needed price does the contract fall
+// back to an ordered search of its quotes. The candidate is the latest of a superset of
+// the qualifying quotes, so when it qualifies it is the answer.
 const SEARCH = `${MAPPED}, eligible AS (
  SELECT c.contract_key, c.symbol, c.expiration, c.strike
  FROM public.broker_contract c
@@ -148,10 +151,8 @@ const SEARCH = `${MAPPED}, eligible AS (
 ), runs AS MATERIALIZED (
  SELECT r.id, r.session_date, r.scheduled_at, row_number() OVER (ORDER BY r.scheduled_at, r.id) AS seq
  FROM public.option_collection_run r
-), quotes AS MATERIALIZED (
- SELECT q.contract_key, q.underlying_price IS NOT NULL AS has_underlying,
-        q.price_status='ok' AND q.mark_per_share >= 0 AS has_mark,
-        r.session_date, r.scheduled_at, r.seq
+), quoted AS MATERIALIZED (
+ SELECT q.contract_key, r.seq, r.session_date, r.scheduled_at
  FROM (SELECT DISTINCT contract_key, expiration FROM listed) k
  JOIN public.broker_option_quote q ON q.contract_key=k.contract_key
  JOIN runs r ON r.id=q.run_id AND r.session_date <= k.expiration
@@ -161,32 +162,59 @@ const SEARCH = `${MAPPED}, eligible AS (
  JOIN public.history_signal_entry g ON g.contract_key=k.vader_key AND g.report_date=l.added::date
  WHERE g.entry_mark_per_share IS NOT NULL
  ORDER BY l.contract_key, l.added, g.captured_at ASC NULLS LAST, g.entry_mark_per_share, g.entry_delta
-), latest_underlying AS (
- SELECT q.contract_key, max(q.seq) AS seq FROM quotes q WHERE q.has_underlying GROUP BY q.contract_key
-), latest_mark AS (
+), last_quote AS (
+ SELECT q.contract_key, max(q.seq) AS seq FROM quoted q GROUP BY q.contract_key
+), last_mark AS (
  SELECT l.contract_key, l.added, max(q.seq) AS seq
  FROM listed l
  JOIN entries e ON e.contract_key=l.contract_key AND e.added=l.added AND e.entry_mark_per_share > 0
- JOIN quotes q ON q.contract_key=l.contract_key
- WHERE q.has_mark AND q.session_date >= l.added::date
+ JOIN quoted q ON q.contract_key=l.contract_key
+ WHERE q.session_date >= l.added::date
    AND q.scheduled_at >= COALESCE(e.captured_at, l.added::date::timestamp AT TIME ZONE 'America/Los_Angeles')
    AND q.scheduled_at <= CURRENT_TIMESTAMP
  GROUP BY l.contract_key, l.added
 )
 SELECT l.contract_key,l.symbol,l.expiration::text,l.strike,
- l.added,l.tier,l.tiers,l.top_pick,uq.underlying_price,
- COALESCE(uq.price_received_at, ur.scheduled_at) AS underlying_at,
+ l.added,l.tier,l.tiers,l.top_pick,
+ COALESCE(uq.underlying_price, uf.underlying_price) AS underlying_price,
+ CASE WHEN uq.underlying_price IS NOT NULL THEN COALESCE(uq.price_received_at, ur.scheduled_at)
+      ELSE uf.underlying_at END AS underlying_at,
  CASE WHEN e.entry_mark_per_share > 0 THEN
-   (e.entry_mark_per_share - mq.mark_per_share) / e.entry_mark_per_share * 100
+   (e.entry_mark_per_share - COALESCE(mq.mark_per_share, mf.mark_per_share)) / e.entry_mark_per_share * 100
  END AS captured_percent
 FROM listed l
 LEFT JOIN entries e ON e.contract_key=l.contract_key AND e.added=l.added
-LEFT JOIN latest_underlying lu ON lu.contract_key=l.contract_key
+LEFT JOIN last_quote lu ON lu.contract_key=l.contract_key
 LEFT JOIN runs ur ON ur.seq=lu.seq
-LEFT JOIN public.broker_option_quote uq ON uq.run_id=ur.id AND uq.contract_key=l.contract_key
-LEFT JOIN latest_mark lm ON lm.contract_key=l.contract_key AND lm.added=l.added
+LEFT JOIN LATERAL (
+   SELECT q.underlying_price, q.price_received_at FROM public.broker_option_quote q
+   WHERE q.run_id=ur.id AND q.contract_key=l.contract_key OFFSET 0
+) uq ON true
+LEFT JOIN LATERAL (
+   SELECT q.underlying_price, COALESCE(q.price_received_at, r.scheduled_at) AS underlying_at
+   FROM public.broker_option_quote q
+   JOIN public.option_collection_run r ON r.id=q.run_id
+   WHERE ur.id IS NOT NULL AND uq.underlying_price IS NULL
+     AND q.contract_key=l.contract_key AND q.underlying_price IS NOT NULL AND r.session_date <= l.expiration
+   ORDER BY r.scheduled_at DESC, r.id DESC LIMIT 1
+) uf ON true
+LEFT JOIN last_mark lm ON lm.contract_key=l.contract_key AND lm.added=l.added
 LEFT JOIN runs mr ON mr.seq=lm.seq
-LEFT JOIN public.broker_option_quote mq ON mq.run_id=mr.id AND mq.contract_key=l.contract_key
+LEFT JOIN LATERAL (
+   SELECT q.run_id, q.mark_per_share FROM public.broker_option_quote q
+   WHERE q.run_id=mr.id AND q.contract_key=l.contract_key
+     AND q.price_status='ok' AND q.mark_per_share >= 0 OFFSET 0
+) mq ON true
+LEFT JOIN LATERAL (
+   SELECT q.mark_per_share
+   FROM public.broker_option_quote q JOIN public.option_collection_run r ON r.id=q.run_id
+   WHERE mr.id IS NOT NULL AND mq.run_id IS NULL
+     AND q.contract_key=l.contract_key AND q.price_status='ok' AND q.mark_per_share >= 0
+     AND r.session_date BETWEEN l.added::date AND l.expiration
+     AND r.scheduled_at >= COALESCE(e.captured_at, l.added::date::timestamp AT TIME ZONE 'America/Los_Angeles')
+     AND r.scheduled_at <= CURRENT_TIMESTAMP
+   ORDER BY r.scheduled_at DESC,r.id DESC LIMIT 1
+) mf ON true
 ORDER BY ${SEARCH_ORDER}`;
 
 const UNMAPPED = `${MAPPED}
