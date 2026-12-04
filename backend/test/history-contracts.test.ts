@@ -37,14 +37,17 @@ describe('history contract captured percentages', () => {
             expect(sql).toContain('g.report_date=l.added::date');
             expect(sql).toContain('e.entry_mark_per_share > 0');
             expect(sql).toContain(
-                '(e.entry_mark_per_share - COALESCE(mq.mark_per_share, mf.mark_per_share)) / e.entry_mark_per_share * 100'
+                '(e.entry_mark_per_share - COALESCE(rm.mark_per_share, mf.mark_per_share)) / e.entry_mark_per_share * 100'
             );
             expect(sql).toContain("q.price_status='ok' AND q.mark_per_share >= 0");
-            expect(sql).toContain('r.session_date <= k.expiration');
-            expect(sql).toContain('q.session_date >= l.added::date');
-            expect(sql).toContain('q.scheduled_at >= COALESCE(e.captured_at');
-            expect(sql).toContain('q.scheduled_at <= CURRENT_TIMESTAMP');
+            expect(sql).toContain('r.session_date <= x.expiration ORDER BY r.seq DESC LIMIT 10');
+            expect(sql).toContain('w.session_date >= l.added::date');
+            expect(sql).toContain('w.scheduled_at >= COALESCE(e.captured_at');
+            expect(sql).toContain('r.scheduled_at <= CURRENT_TIMESTAMP');
             expect(sql).toContain('row_number() OVER (ORDER BY r.scheduled_at, r.id)');
+            // A contract with no qualifying quote in its recent runs falls back to an exact search.
+            expect(sql).toContain('WHERE ru.contract_key IS NULL');
+            expect(sql).toContain('WHERE rm.contract_key IS NULL AND e.entry_mark_per_share > 0');
             // The page is cut before any quote lookup, so an empty search prices only one page.
             expect(sql.indexOf('OFFSET $2 LIMIT $3')).toBeLessThan(sql.indexOf('broker_option_quote'));
             // The symbol filter runs before the capture-owner probe, so a filtered search stays narrow.
