@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { HistoryResponse } from '@weboptions/shared';
@@ -140,11 +140,17 @@ function shownChart() {
     return within(document.querySelector<HTMLElement>('.history-chart-pane[data-active="true"]')!);
 }
 beforeEach(() => {
+    // The fixture contract expires 2026-10-30; hold the clock on its signal date so it stays open.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-23T20:00:00Z'));
     vi.clearAllMocks();
     localStorage.clear();
     api.search.mockResolvedValue({ items: [contract], hasMore: false, unmappedContracts: 0 });
     api.dates.mockResolvedValue({ dates: ['2026-10-23'] });
     api.history.mockResolvedValue(result);
+});
+afterEach(() => {
+    vi.useRealTimers();
 });
 describe('contract history page', () => {
     it('makes the settle capture dot larger than regular capture dots', () => {
