@@ -5,7 +5,7 @@ import { loadConfig, type AppConfig } from '../src/config';
 import * as authRepository from '../src/auth/repository';
 import * as cautionRepository from '../src/caution/repository';
 
-const publicOrigin = 'https://web-options.jimlertech.com';
+const publicOrigin = 'https://web-options.headlonglabs.com';
 const privateOrigin = 'https://jimbrownhome1.tail8ad282.ts.net:8797';
 const config: AppConfig = {
     auth: { mode: 'access', allowedOrigins: [publicOrigin, privateOrigin] },

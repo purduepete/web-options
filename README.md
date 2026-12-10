@@ -151,11 +151,11 @@ See the collector guide for schedules, partial-data handling, credentials and st
 
 Web Options allows framing by itself and the exact SiteDock HTTPS origins:
 `https://jimbrownlaptop.tail8ad282.ts.net` (kept until the laptop instance is retired),
-`https://site-dock.jimlertech.com` (SolutionDeploy), and
+`https://site-dock.headlonglabs.com` (SolutionDeploy), and
 `https://jimbrownhome1.tail8ad282.ts.net:8790`.
 The port is part of the origin, so it must match exactly.
 The backend sets
-`Content-Security-Policy: frame-ancestors 'self' https://jimbrownlaptop.tail8ad282.ts.net https://site-dock.jimlertech.com https://jimbrownhome1.tail8ad282.ts.net:8790`
+`Content-Security-Policy: frame-ancestors 'self' https://jimbrownlaptop.tail8ad282.ts.net https://site-dock.headlonglabs.com https://jimbrownhome1.tail8ad282.ts.net:8790`
 instead of `X-Frame-Options: SAMEORIGIN`. Other parent origins, including local
 HTTP SiteDock, remain blocked. This policy does not change API authentication,
 CORS, or database permissions. Standalone access continues to work.
@@ -249,12 +249,12 @@ rejected before routing. CORS permits only that list. Embedding permission is a
 separate allowlist and doesn't grant API write access.
 
 The parent deployment must verify Cloudflare Access on
-`https://web-options.jimlertech.com`, including intended API policy exceptions,
+`https://web-options.headlonglabs.com`, including intended API policy exceptions,
 and Tailscale access controls on
 `https://jimbrownhome1.tail8ad282.ts.net:8797`. Both proxies must point to
 `http://127.0.0.1:18797`; never expose the origin publicly. Access mode trusts these
 external boundaries and does not validate Cloudflare JWTs or identity headers.
-Trade links use `https://web-portfolio.jimlertech.com`.
+Trade links use `https://web-portfolio.headlonglabs.com`.
 
 For the hosted installation, use the recorded release procedure below, including
 for frontend-only updates. Its build uses `npm run build:frontend:access` from the repository
@@ -298,7 +298,7 @@ administrators and `NT AUTHORITY\LOCAL SERVICE`:
         "DB_USER": "weboptions_ro",
         "DB_PASSWORD": "<existing password>",
         "WEBOPTIONS_AUTH_MODE": "access",
-        "WEBOPTIONS_ALLOWED_ORIGINS": "https://web-options.jimlertech.com,https://jimbrownhome1.tail8ad282.ts.net:8797",
+        "WEBOPTIONS_ALLOWED_ORIGINS": "https://web-options.headlonglabs.com,https://jimbrownhome1.tail8ad282.ts.net:8797",
         "WEBPORTFOLIO_API_URL": "<existing Portfolio API URL>",
         "WEBPORTFOLIO_SERVICE_KEY": "<existing outbound service key>"
     }

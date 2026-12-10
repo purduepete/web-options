@@ -24,7 +24,7 @@ export function createApp(config: AppConfig): Express {
                     frameAncestors: [
                         "'self'",
                         'https://jimbrownlaptop.tail8ad282.ts.net',
-                        'https://site-dock.jimlertech.com',
+                        'https://site-dock.headlonglabs.com',
                         'https://jimbrownhome1.tail8ad282.ts.net:8790',
                     ],
                 },
