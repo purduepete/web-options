@@ -141,7 +141,7 @@ SolutionDeploy's standalone `scripts\Test-CollectorAccess.ps1` checks access wit
 collectors or database isolation probes.
 
 The installer registers a one-minute collector tick and a separate one-minute
-watchdog under `\JimlerTech`, running as LOCAL SERVICE without sign-in. Without
+watchdog under `\HeadlongLabs`, running as LOCAL SERVICE without sign-in. Without
 `-EnableCollection` both tasks are registered disabled.
 
 ## Commands

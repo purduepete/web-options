@@ -61,19 +61,19 @@ foreach ($kind in @('tick', 'watchdog')) {
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 4) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $triggers = @($boot, $repeat)
-    Register-ScheduledTask -TaskPath '\JimlerTech\' -TaskName $taskName -Action $action `
+    Register-ScheduledTask -TaskPath '\HeadlongLabs\' -TaskName $taskName -Action $action `
         -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
     if ($EnableCollection) {
-        Enable-ScheduledTask -TaskPath '\JimlerTech\' -TaskName $taskName | Out-Null
+        Enable-ScheduledTask -TaskPath '\HeadlongLabs\' -TaskName $taskName | Out-Null
     }
     else {
-        Disable-ScheduledTask -TaskPath '\JimlerTech\' -TaskName $taskName | Out-Null
+        Disable-ScheduledTask -TaskPath '\HeadlongLabs\' -TaskName $taskName | Out-Null
     }
     Write-Host "$taskName registered; enabled=$([bool]$EnableCollection); account=LOCAL SERVICE"
 }
 # The nightly Azure comparison audit was retired; remove its task if an older install left it.
 $retired = 'SolutionDeploy-web-options-daily-audit'
-if (Get-ScheduledTask -TaskPath '\JimlerTech\' -TaskName $retired -ErrorAction SilentlyContinue) {
-    Unregister-ScheduledTask -TaskPath '\JimlerTech\' -TaskName $retired -Confirm:$false
+if (Get-ScheduledTask -TaskPath '\HeadlongLabs\' -TaskName $retired -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskPath '\HeadlongLabs\' -TaskName $retired -Confirm:$false
     Write-Host "$retired removed"
 }
