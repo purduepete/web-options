@@ -78,11 +78,13 @@ The WebOptions collector already captures broker quotes for the same contracts a
 | `scripts/serve.ps1`, `scripts/weboptions.ps1`, `scripts/Start-Deployment.ps1`, `scripts/Install-CollectorTasks.ps1` | reference Azure settings | Remove the Azure settings in #11 |
 | `collector/config.py`, `config.example.json` | `azure` block required | Make it absent in #11 |
 
-## Decisions needed, and blockers
+## Decisions
 
-1. **Owned positions (A3, `POSITION_QUERY`, and the owned join in `signals/sql.ts`).** This is the only data WebOptions cannot produce itself. `dbo.option_transactions` is WebPortfolio's live data. Until WebPortfolio moves its own data off Azure, a local WebPortfolio endpoint still reads Azure underneath. This is web-portfolio#654's main question and blocks #11's "no Azure" proof.
-2. **Signal ingest.** The Telegram pull already runs on the host but writes to Azure. It needs a local write target. Choices: (a) WebPortfolio writes both Azure and local during the transition, or (b) WebOptions takes ownership of signal ingest. _Proposed:_ (a), to keep WebPortfolio unchanged.
-3. **Derived prices and outcomes.** _Proposed:_ compute them locally from the collector's broker quotes, validated against the Azure values for the readiness sessions in #12.
+Settled 12/19/2026; the design is in [web-portfolio documentation/weboptions-local-producers.md](https://github.com/purduepete/web-portfolio/blob/main/documentation/weboptions-local-producers.md) (web-portfolio#654).
+
+1. **Owned positions (Jim):** read from the local WebPortfolio API. This is the one accepted exception: WebPortfolio keeps reading its own Azure trade data. Every direct `dbo.option_transactions` read moves to it: `POSITION_QUERY`, the owned join in `signals/sql.ts`, and the owned lookups in `market/repository.ts`.
+2. **One interface:** WebOptions reads signals, tracked contracts, VIX and owned positions from the local WebPortfolio API (`/api/local-feed/*` on loopback). WebPortfolio's Telegram pull writes them to a new `signals` schema in the local `web_portfolio` database, beside its Azure writes. WebOptions never connects to `web_portfolio`, per the solution-deploy PostgreSQL policy. Where the tables above say "local replacement" for signals, tracked contracts or VIX, read "through `/api/local-feed/*`". The collector's `public.vader_signal` copy is then fed from that API instead of Azure.
+3. **Derived prices and outcomes:** computed by the WebOptions collector from its broker quotes. Entry quote is the first observation at or after first-seen; close is the 13:10 `settle` observation. Both are validated against the Azure values for the readiness sessions in #12.
 
 ## Still to do for #7
 
