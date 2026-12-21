@@ -37,6 +37,9 @@ export function requireApiKey(config: AppConfig) {
         }
 
         try {
+            if (!config.db) {
+                throw new Error('api-key mode requires Azure SQL database configuration');
+            }
             // Deliberately does not record a last-used timestamp. The service login is
             // denied every write, so any such bookkeeping would break every request.
             const record = await findActiveKey(config.db, hashKey(provided));

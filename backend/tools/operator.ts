@@ -1,6 +1,8 @@
 import sql from 'mssql';
 import path from 'node:path';
-import { loadConfig, type AppConfig } from '../src/config';
+import { loadConfig, type AppConfig, type DbConfig } from '../src/config';
+
+export type OperatorConfig = AppConfig & { db: DbConfig };
 
 /**
  * Connection helper for the operator tools.
@@ -17,8 +19,11 @@ export const READ_ONLY_LOGIN = 'weboptions_ro';
 export const SECRET_DIR = path.resolve(__dirname, '../../.secrets');
 export const SECRET_FILE = path.join(SECRET_DIR, 'weboptions_ro.password');
 
-export function loadOperatorConfig(): AppConfig {
+export function loadOperatorConfig(): OperatorConfig {
     const config = loadConfig();
+    if (!config.db) {
+        throw new Error('Azure SQL DB_SERVER/DB_NAME/DB_USER/DB_PASSWORD are required for SQL Server operator tools.');
+    }
     if (config.db.user.toLowerCase() === READ_ONLY_LOGIN) {
         throw new Error(
             `Refusing to run: DB_USER is ${READ_ONLY_LOGIN}, which is the service login and ` +
@@ -26,10 +31,10 @@ export function loadOperatorConfig(): AppConfig {
                 'the laptop, never on the server.'
         );
     }
-    return config;
+    return { ...config, db: config.db };
 }
 
-export async function connectAsOperator(config: AppConfig): Promise<sql.ConnectionPool> {
+export async function connectAsOperator(config: OperatorConfig): Promise<sql.ConnectionPool> {
     return new sql.ConnectionPool({
         server: config.db.server,
         database: config.db.database,
@@ -41,6 +46,6 @@ export async function connectAsOperator(config: AppConfig): Promise<sql.Connecti
     }).connect();
 }
 
-export function describeTarget(config: AppConfig): string {
+export function describeTarget(config: OperatorConfig): string {
     return `${config.db.user}@${config.db.server}/${config.db.database}`;
 }

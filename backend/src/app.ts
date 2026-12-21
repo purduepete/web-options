@@ -62,7 +62,7 @@ export function createApp(config: AppConfig): Express {
 
     // Liveness says the process answers; this says it can actually do its job.
     app.get('/readyz', (_req, res) => {
-        void pingDatabase(config.db).then(
+        void pingDatabase(config).then(
             () => res.json({ status: 'ok', database: 'ok' }),
             (error: unknown) => {
                 const failure = classifyDbError(error) ?? 'database_unreachable';

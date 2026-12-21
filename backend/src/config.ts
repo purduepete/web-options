@@ -9,10 +9,19 @@ export interface DbConfig {
     password: string;
 }
 
+export interface PgAppConfig {
+    host: string;
+    port: number;
+    database: string;
+    user: string;
+    passfile: string;
+}
+
 export interface AppConfig {
     history?: { passfile: string; python: string; collectorRoot: string };
     auth?: { mode: 'api-key' | 'access'; allowedOrigins: string[] };
-    db: DbConfig;
+    pgApp?: PgAppConfig;
+    db?: DbConfig;
     webportfolio: {
         apiUrl: string | null;
         serviceKey: string | null;
@@ -21,6 +30,20 @@ export interface AppConfig {
     host: string;
     nodeEnv: string;
     webRoot: string | null;
+}
+
+export type DataTarget = DbConfig | AppConfig;
+
+export function isPgAppTarget(target: DataTarget): target is AppConfig & { pgApp: PgAppConfig } {
+    return 'pgApp' in target && target.pgApp !== undefined;
+}
+
+export function requireMssqlDb(target: DataTarget): DbConfig {
+    if ('server' in target) return target;
+    if (!target.db) {
+        throw new Error('Azure SQL DbConfig is not configured.');
+    }
+    return target.db;
 }
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -91,6 +114,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     const fallback = iniPath ? readIniFallback(path.resolve(iniPath)) : {};
     const secretsDir = env.WEBOPTIONS_SECRETS_DIR ? path.resolve(env.WEBOPTIONS_SECRETS_DIR) : DEFAULT_SECRETS_DIR;
 
+    const pgAppPassfile = clean(env.WEBOPTIONS_APP_PGPASSFILE);
+    const pgApp: PgAppConfig | undefined = pgAppPassfile
+        ? {
+              host: clean(env.WEBOPTIONS_PG_HOST) ?? '127.0.0.1',
+              port: Number(env.WEBOPTIONS_PG_PORT ?? 5432),
+              database: clean(env.WEBOPTIONS_PG_DATABASE) ?? 'web_options',
+              user: clean(env.WEBOPTIONS_PG_USER) ?? 'sd_web_options_app',
+              passfile: path.resolve(pgAppPassfile),
+          }
+        : undefined;
+
     const db: Partial<DbConfig> = {
         server: env.DB_SERVER ?? fallback.server,
         database: env.DB_NAME ?? fallback.database,
@@ -99,12 +133,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     };
 
     const missing = (['server', 'database', 'user', 'password'] as const).filter((key) => !db[key]);
-    if (missing.length > 0) {
+    const hasCompleteMssql = missing.length === 0;
+    if (!pgApp && !hasCompleteMssql) {
         throw new Error(
             `Database configuration incomplete — missing ${missing.join(', ')}. ` +
-                'Set DB_SERVER / DB_NAME / DB_USER / DB_PASSWORD, or point ' +
+                'Set WEBOPTIONS_APP_PGPASSFILE for local PostgreSQL, or set ' +
+                'DB_SERVER / DB_NAME / DB_USER / DB_PASSWORD, or point ' +
                 'WEBPORTFOLIO_CONFIG_PATH at a config.ini with a [Database] section.'
         );
+    }
+    if (mode === 'api-key' && !hasCompleteMssql) {
+        throw new Error('api-key mode requires DB_SERVER / DB_NAME / DB_USER / DB_PASSWORD.');
     }
 
     const config: AppConfig = {
@@ -116,7 +155,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
               }
             : undefined,
         auth,
-        db: db as DbConfig,
+        pgApp,
+        db: hasCompleteMssql ? (db as DbConfig) : undefined,
         webportfolio: {
             apiUrl: clean(env.WEBPORTFOLIO_API_URL) ?? readSecretFile('webportfolio_api_url', secretsDir),
             serviceKey: clean(env.WEBPORTFOLIO_SERVICE_KEY) ?? readSecretFile('webportfolio_service.key', secretsDir),

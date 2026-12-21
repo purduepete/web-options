@@ -1,15 +1,13 @@
 import type { VixQuote } from '@weboptions/shared';
-import type { DbConfig } from '../config';
+import { isPgAppTarget, requireMssqlDb, type DataTarget } from '../config';
 import { getPool } from '../db';
+import { fetchLocalVix } from '../localFeedClient';
 import { sqlDateToIso } from '../signals/shape';
 
 /**
- * The VIX, read out of webportfolio's daily price table. That app's price-updater
- * Function writes one row per symbol per session just after midnight, so the newest
- * row is the last close.
- *
- * `dbo.stock_price` is the third and last thing this login may read; migration 012
- * grants it by object, and says why.
+ * In local PostgreSQL mode (`config.pgApp`), VIX is read from WebPortfolio's
+ * loopback `/api/local-feed/vix` endpoint (backed by `signals.vix_latest`).
+ * In legacy Azure SQL mode, it reads `dbo.stock_price` directly.
  */
 
 const VIX_QUERY = `
@@ -30,8 +28,12 @@ function toNumber(value: unknown): number | null {
     return Number.isFinite(parsed) ? parsed : null;
 }
 
-export async function readVix(db: DbConfig): Promise<VixQuote | null> {
-    const pool = await getPool(db);
+export async function readVix(target: DataTarget): Promise<VixQuote | null> {
+    if (isPgAppTarget(target)) {
+        return fetchLocalVix(target);
+    }
+
+    const pool = await getPool(requireMssqlDb(target));
     const result = await pool.request().query<VixRow>(VIX_QUERY);
     const row = result.recordset[0];
     if (!row) return null;

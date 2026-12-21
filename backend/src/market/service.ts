@@ -1,5 +1,5 @@
 import { RECENT_SIGNAL_WINDOW_DAYS, type IsoDate, type SymbolDetail } from '@weboptions/shared';
-import type { DbConfig } from '../config';
+import type { DataTarget } from '../config';
 import { recentSignalStats, resolvePastSignals, sixMonthSlice, sma } from './metrics';
 import {
     ownedContractsFor,
@@ -63,7 +63,7 @@ export interface SymbolDetailOptions {
 }
 
 export async function getSymbolDetail(
-    db: DbConfig,
+    db: DataTarget,
     rawSymbol: string,
     options: SymbolDetailOptions = {}
 ): Promise<SymbolDetail | null> {
@@ -79,7 +79,7 @@ export async function getSymbolDetail(
     return pending;
 }
 
-async function build(db: DbConfig, symbol: string, options: SymbolDetailOptions): Promise<SymbolDetail> {
+async function build(db: DataTarget, symbol: string, options: SymbolDetailOptions): Promise<SymbolDetail> {
     const today = options.today ?? new Date().toISOString().slice(0, 10);
 
     const cached = await readCached(db, symbol).catch(() => null);

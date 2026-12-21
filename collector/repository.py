@@ -396,3 +396,167 @@ class Repository:
             (at, status, counts["expected"], counts["price"], counts["delta"], counts["iv"], run_id),
         )
         return {"status": status, **counts}
+
+    def get_feed_cursor(self, feed_name: str) -> tuple[str | None, str | None]:
+        row = self.execute(
+            "SELECT TO_CHAR(cursor_ts, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS cursor_ts, TRIM(cursor_key) AS cursor_key "
+            "FROM public.feed_sync_state WHERE feed_name = %s",
+            (feed_name,),
+        ).fetchone()
+        if not row:
+            return None, None
+        return row["cursor_ts"], row["cursor_key"]
+
+    def set_feed_cursor(self, feed_name: str, cursor_ts: str, cursor_key: str) -> None:
+        normalized_ts = cursor_ts.rstrip("Z").replace("T", " ")[:19]
+        self.execute(
+            """
+            INSERT INTO public.feed_sync_state (feed_name, cursor_ts, cursor_key, updated_at)
+            VALUES (%s, %s::timestamp(0), %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (feed_name) DO UPDATE SET
+                cursor_ts = EXCLUDED.cursor_ts,
+                cursor_key = EXCLUDED.cursor_key,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (feed_name, normalized_ts, cursor_key.strip()),
+        )
+
+    def upsert_signal_mirror(self, signals: list[dict]) -> int:
+        if not signals:
+            return 0
+        with self.connection.transaction():
+            for s in signals:
+                created = str(s["created_date"]).rstrip("Z").replace("T", " ")[:19]
+                updated = str(s["updated_date"]).rstrip("Z").replace("T", " ")[:19]
+                superseded = (
+                    str(s["superseded_at"]).rstrip("Z").replace("T", " ")[:19]
+                    if s.get("superseded_at")
+                    else None
+                )
+                self.execute(
+                    """
+                    INSERT INTO public.telegram_signal_mirror (
+                        signal_key, message_id, telegram_message_id, source_line_number,
+                        raw_line_text, report_date, symbol, sector, option_right, strike,
+                        expiration, strategy_type, action, dte, delta, beta,
+                        annualized_yield, premium, collateral, collateral_bucket, tier,
+                        profile, is_top_pick, contract_key, is_current, superseded_at,
+                        parser_version, parse_status, parse_error, created_date, updated_date
+                    )
+                    VALUES (
+                        %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                        %s,%s,%s,%s,%s,%s::timestamp(0),%s,%s,%s,%s::timestamp(0),%s::timestamp(0)
+                    )
+                    ON CONFLICT (signal_key) DO UPDATE SET
+                        message_id = EXCLUDED.message_id,
+                        telegram_message_id = EXCLUDED.telegram_message_id,
+                        source_line_number = EXCLUDED.source_line_number,
+                        raw_line_text = EXCLUDED.raw_line_text,
+                        report_date = EXCLUDED.report_date,
+                        symbol = EXCLUDED.symbol,
+                        sector = EXCLUDED.sector,
+                        option_right = EXCLUDED.option_right,
+                        strike = EXCLUDED.strike,
+                        expiration = EXCLUDED.expiration,
+                        strategy_type = EXCLUDED.strategy_type,
+                        action = EXCLUDED.action,
+                        dte = EXCLUDED.dte,
+                        delta = EXCLUDED.delta,
+                        beta = EXCLUDED.beta,
+                        annualized_yield = EXCLUDED.annualized_yield,
+                        premium = EXCLUDED.premium,
+                        collateral = EXCLUDED.collateral,
+                        collateral_bucket = EXCLUDED.collateral_bucket,
+                        tier = EXCLUDED.tier,
+                        profile = EXCLUDED.profile,
+                        is_top_pick = EXCLUDED.is_top_pick,
+                        contract_key = EXCLUDED.contract_key,
+                        is_current = EXCLUDED.is_current,
+                        superseded_at = EXCLUDED.superseded_at,
+                        parser_version = EXCLUDED.parser_version,
+                        parse_status = EXCLUDED.parse_status,
+                        parse_error = EXCLUDED.parse_error,
+                        updated_date = EXCLUDED.updated_date
+                    """,
+                    (
+                        str(s["signal_key"]).strip(),
+                        s["message_id"],
+                        s["telegram_message_id"],
+                        s["source_line_number"],
+                        s["raw_line_text"],
+                        s.get("report_date"),
+                        s.get("symbol"),
+                        s.get("sector"),
+                        s.get("option_right"),
+                        s.get("strike"),
+                        s.get("expiration"),
+                        s.get("strategy_type"),
+                        s.get("action"),
+                        s.get("dte"),
+                        s.get("delta"),
+                        s.get("beta"),
+                        s.get("annualized_yield"),
+                        s.get("premium"),
+                        s.get("collateral"),
+                        s.get("collateral_bucket"),
+                        s.get("tier"),
+                        s.get("profile"),
+                        bool(s.get("is_top_pick")),
+                        str(s["contract_key"]).strip() if s.get("contract_key") else None,
+                        bool(s.get("is_current", True)),
+                        superseded,
+                        s.get("parser_version", 1),
+                        s.get("parse_status", "parsed"),
+                        s.get("parse_error"),
+                        created,
+                        updated,
+                    ),
+                )
+        return len(signals)
+
+    def active_mirror_signals(self, day: date, active_keys: set[str]) -> list[dict]:
+        if not active_keys:
+            return []
+        return self.execute(
+            """
+            SELECT TRIM(s.signal_key) AS signal_key, TRIM(s.contract_key) AS contract_key,
+                   s.symbol, s.expiration, s.strike, s.report_date,
+                   COALESCE(s.tier, s.profile) AS tier, s.is_top_pick, s.premium,
+                   s.annualized_yield, s.collateral, s.dte, s.delta,
+                   q.mark AS entry_mark_per_share, q.delta AS entry_delta,
+                   q.implied_volatility AS entry_iv, q.bid AS entry_bid_per_share,
+                   q.ask AS entry_ask_per_share, q.underlying_price AS entry_underlying_price,
+                   q.is_illiquid_quote AS entry_illiquid, q.captured_at_utc AS entry_captured_at
+            FROM public.telegram_signal_mirror s
+            LEFT JOIN public.signal_entry_quote q
+              ON TRIM(q.contract_key) = TRIM(s.contract_key) AND q.report_date = s.report_date
+            WHERE s.is_current = TRUE
+              AND s.parse_status = 'parsed'
+              AND s.option_right = 'P'
+              AND s.strategy_type = 'CSP'
+              AND s.expiration >= %s
+              AND TRIM(s.contract_key) = ANY(%s::text[])
+            ORDER BY s.signal_key
+            """,
+            (day, sorted(active_keys)),
+        ).fetchall()
+
+    def recent_portfolio_owners(self, day: date) -> list[dict]:
+        """Return last known portfolio owners synced within the last 3 calendar days (covering 1 trading day + weekend)."""
+        rows = self.execute(
+            """
+            SELECT o.source_id, o.authenticated_user_id, o.account_id, o.is_paper,
+                   c.symbol, c.expiration, c.strike,
+                   o.source_payload->>'transaction_date' AS transaction_date,
+                   (o.source_payload->>'contracts')::integer AS contracts
+            FROM public.option_owner o
+            JOIN public.broker_contract c ON c.contract_key = o.contract_key
+            WHERE o.source_kind = 'portfolio'
+              AND o.source_current = TRUE
+              AND c.expiration >= %s
+              AND o.synced_at >= CURRENT_TIMESTAMP - INTERVAL '3 days'
+            ORDER BY o.source_id
+            """,
+            (day,),
+        ).fetchall()
+        return [dict(r) for r in rows]

@@ -30,7 +30,15 @@ if ($settings.Environment -isnot [System.Collections.IDictionary]) {
     throw 'Settings JSON must contain an Environment dictionary.'
 }
 $environment = $settings.Environment
-foreach ($name in @('DB_SERVER', 'DB_NAME', 'DB_USER', 'DB_PASSWORD', 'WEBPORTFOLIO_API_URL', 'WEBPORTFOLIO_SERVICE_KEY', 'WEBOPTIONS_ALLOWED_ORIGINS')) {
+$useLocalPg = $environment.ContainsKey('WEBOPTIONS_APP_PGPASSFILE') -and
+    ($environment['WEBOPTIONS_APP_PGPASSFILE'] -is [string]) -and
+    -not [string]::IsNullOrWhiteSpace($environment['WEBOPTIONS_APP_PGPASSFILE'])
+
+$requiredNames = @('WEBPORTFOLIO_API_URL', 'WEBOPTIONS_ALLOWED_ORIGINS')
+if (-not $useLocalPg) {
+    $requiredNames += @('DB_SERVER', 'DB_NAME', 'DB_USER', 'DB_PASSWORD', 'WEBPORTFOLIO_SERVICE_KEY')
+}
+foreach ($name in $requiredNames) {
     if ($environment[$name] -isnot [string] -or [string]::IsNullOrWhiteSpace($environment[$name])) {
         throw "Settings Environment requires $name."
     }
@@ -40,8 +48,9 @@ if ($environment['WEBOPTIONS_AUTH_MODE'] -ne 'access') {
 }
 $allowedNames = @(
     'DB_SERVER', 'DB_NAME', 'DB_USER', 'DB_PASSWORD',
+    'WEBOPTIONS_APP_PGPASSFILE', 'WEBOPTIONS_PG_HOST', 'WEBOPTIONS_PG_PORT', 'WEBOPTIONS_PG_DATABASE', 'WEBOPTIONS_PG_USER',
     'WEBPORTFOLIO_API_URL', 'WEBPORTFOLIO_SERVICE_KEY',
-    'WEBOPTIONS_AUTH_MODE', 'WEBOPTIONS_ALLOWED_ORIGINS'
+    'WEBOPTIONS_AUTH_MODE', 'WEBOPTIONS_ALLOWED_ORIGINS',
     'PGPASSFILE', 'WEBOPTIONS_HISTORY_PYTHON', 'WEBOPTIONS_HISTORY_COLLECTOR_ROOT'
 )
 foreach ($name in $environment.Keys) {

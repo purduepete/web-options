@@ -1,10 +1,21 @@
 import sql from 'mssql';
 import type { DaySignals, IsoDate, Trade } from '@weboptions/shared';
-import type { DbConfig } from '../config';
+import { isPgAppTarget, requireMssqlDb, type AppConfig, type DataTarget, type DbConfig } from '../config';
 import { getPool } from '../db';
+import { fetchLocalOpenPositions, indexOpenPositionsBySignal, positionMatchKey } from '../localFeedClient';
+import { getAppPgPool } from '../pgDb';
 import { addDays, mondayOf, toIsoDate } from '../weeks';
 import { groupIntoDays, sqlDateToIso, toTrade, type SignalRow } from './shape';
-import { EARLIEST_DATE_QUERY, EXISTS_QUERY, SIGNAL_DATES_QUERY, SIGNAL_QUERY } from './sql';
+import {
+    EARLIEST_DATE_QUERY,
+    EXISTS_QUERY,
+    PG_EARLIEST_DATE_QUERY,
+    PG_EXISTS_QUERY,
+    PG_SIGNAL_DATES_QUERY,
+    PG_SIGNAL_QUERY,
+    SIGNAL_DATES_QUERY,
+    SIGNAL_QUERY,
+} from './sql';
 
 async function requestFor(db: DbConfig): Promise<sql.Request> {
     const pool = await getPool(db);
@@ -26,8 +37,40 @@ function bindRange(request: sql.Request, from: IsoDate, to: IsoDate): sql.Reques
     return request.input('weekStart', sql.VarChar(10), from).input('weekEnd', sql.VarChar(10), to);
 }
 
-export async function fetchWeek(db: DbConfig, monday: Date): Promise<DaySignals[]> {
-    const request = bindWeek(await requestFor(db), monday);
+async function attachOwnedCounts(config: AppConfig, rows: SignalRow[]): Promise<SignalRow[]> {
+    if (rows.length === 0) return rows;
+    const positions = await fetchLocalOpenPositions(config);
+    if (positions.length === 0) return rows;
+
+    const index = indexOpenPositionsBySignal(positions);
+    return rows.map((row) => {
+        const strike = typeof row.strike === 'number' ? row.strike : Number(row.strike);
+        const key = positionMatchKey(
+            row.symbol,
+            Number.isFinite(strike) ? strike : null,
+            sqlDateToIso(row.expiration),
+            sqlDateToIso(row.report_date)
+        );
+        const counts = key ? index.get(key) : undefined;
+        if (!counts) return row;
+        return {
+            ...row,
+            owned_live_contracts: counts.live,
+            owned_paper_contracts: counts.paper,
+        };
+    });
+}
+
+export async function fetchWeek(target: DataTarget, monday: Date): Promise<DaySignals[]> {
+    const from = toIsoDate(monday);
+    const to = toIsoDate(addDays(monday, 4));
+    if (isPgAppTarget(target)) {
+        const pool = getAppPgPool(target.pgApp);
+        const result = await pool.query<SignalRow>(PG_SIGNAL_QUERY, [from, to]);
+        const enriched = await attachOwnedCounts(target, result.rows);
+        return groupIntoDays(enriched, monday);
+    }
+    const request = bindWeek(await requestFor(requireMssqlDb(target)), monday);
     const result = await request.query<SignalRow>(SIGNAL_QUERY);
     return groupIntoDays(result.recordset, monday);
 }
@@ -36,8 +79,13 @@ export async function fetchWeek(db: DbConfig, monday: Date): Promise<DaySignals[
  * Rows across a span, ungrouped. The summary needs each row's own report_date to
  * file it under a week, and a Trade carries no date.
  */
-export async function fetchRange(db: DbConfig, from: IsoDate, to: IsoDate): Promise<SignalRow[]> {
-    const request = bindRange(await requestFor(db), from, to);
+export async function fetchRange(target: DataTarget, from: IsoDate, to: IsoDate): Promise<SignalRow[]> {
+    if (isPgAppTarget(target)) {
+        const pool = getAppPgPool(target.pgApp);
+        const result = await pool.query<SignalRow>(PG_SIGNAL_QUERY, [from, to]);
+        return attachOwnedCounts(target, result.rows);
+    }
+    const request = bindRange(await requestFor(requireMssqlDb(target)), from, to);
     const result = await request.query<SignalRow>(SIGNAL_QUERY);
     return result.recordset;
 }
@@ -50,46 +98,56 @@ export async function fetchRange(db: DbConfig, from: IsoDate, to: IsoDate): Prom
  * the ownership join. A day is tens of rows, so narrowing it here costs nothing.
  */
 export async function fetchSignal(
-    db: DbConfig,
-    target: { symbol: string; reportDate: IsoDate; strike: number; expiration: IsoDate }
+    target: DataTarget,
+    lookup: { symbol: string; reportDate: IsoDate; strike: number; expiration: IsoDate }
 ): Promise<Trade | null> {
-    const rows = await fetchRange(db, target.reportDate, target.reportDate);
+    const rows = await fetchRange(target, lookup.reportDate, lookup.reportDate);
     const match = rows.find(
         (row) =>
-            row.symbol === target.symbol &&
-            Number(row.strike) === target.strike &&
-            sqlDateToIso(row.expiration) === target.expiration
+            row.symbol === lookup.symbol &&
+            Number(row.strike) === lookup.strike &&
+            sqlDateToIso(row.expiration) === lookup.expiration
     );
     return match ? toTrade(match) : null;
 }
 
 /** Every date with signals, ascending. Small: one row per trading day, ever. */
-export async function signalDates(db: DbConfig): Promise<IsoDate[]> {
-    const request = await requestFor(db);
-    const result = await request.query<{ report_date: unknown }>(SIGNAL_DATES_QUERY);
+export async function signalDates(target: DataTarget): Promise<IsoDate[]> {
+    const rawRows: { report_date: unknown }[] = isPgAppTarget(target)
+        ? (await getAppPgPool(target.pgApp).query<{ report_date: unknown }>(PG_SIGNAL_DATES_QUERY)).rows
+        : (await (await requestFor(requireMssqlDb(target))).query<{ report_date: unknown }>(SIGNAL_DATES_QUERY))
+              .recordset;
+
     const dates: IsoDate[] = [];
-    for (const row of result.recordset) {
+    for (const row of rawRows) {
         const iso = sqlDateToIso(row.report_date);
         if (iso) dates.push(iso);
     }
     return dates;
 }
 
-export async function weekHasData(db: DbConfig, monday: Date): Promise<boolean> {
-    const request = bindWeek(await requestFor(db), monday);
+export async function weekHasData(target: DataTarget, monday: Date): Promise<boolean> {
+    if (isPgAppTarget(target)) {
+        const pool = getAppPgPool(target.pgApp);
+        const result = await pool.query(PG_EXISTS_QUERY, [toIsoDate(monday), toIsoDate(addDays(monday, 4))]);
+        return result.rows.length > 0;
+    }
+    const request = bindWeek(await requestFor(requireMssqlDb(target)), monday);
     const result = await request.query(EXISTS_QUERY);
     return result.recordset.length > 0;
 }
 
-export async function earliestWeekMonday(db: DbConfig): Promise<IsoDate | null> {
-    const request = await requestFor(db);
-    const result = await request.query<{ earliest: unknown }>(EARLIEST_DATE_QUERY);
-    const earliest = result.recordset[0]?.earliest;
+export async function earliestWeekMonday(target: DataTarget): Promise<IsoDate | null> {
+    const earliest: unknown = isPgAppTarget(target)
+        ? (await getAppPgPool(target.pgApp).query<{ earliest: unknown }>(PG_EARLIEST_DATE_QUERY)).rows[0]?.earliest
+        : (await (await requestFor(requireMssqlDb(target))).query<{ earliest: unknown }>(EARLIEST_DATE_QUERY))
+              .recordset[0]?.earliest;
+
     if (earliest === null || earliest === undefined) return null;
-    // MIN(report_date) comes back as a UTC-midnight Date; go through the same
-    // normalizer the row shaper uses rather than trusting local getters.
-    const iso = earliest instanceof Date ? earliest : new Date(String(earliest));
-    const utcMidnight = new Date(Date.UTC(iso.getUTCFullYear(), iso.getUTCMonth(), iso.getUTCDate()));
-    const asLocal = new Date(utcMidnight.getUTCFullYear(), utcMidnight.getUTCMonth(), utcMidnight.getUTCDate());
+    const isoDate = sqlDateToIso(earliest);
+    if (!isoDate) return null;
+    const [year, month, day] = isoDate.split('-').map(Number);
+    if (!year || !month || !day) return null;
+    const asLocal = new Date(year, month - 1, day);
     return toIsoDate(mondayOf(asLocal));
 }

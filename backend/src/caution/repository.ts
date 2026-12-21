@@ -1,17 +1,17 @@
 import sql from 'mssql';
-import type { DbConfig } from '../config';
+import { isPgAppTarget, requireMssqlDb, type DataTarget } from '../config';
 import { getPool } from '../db';
-
-/**
- * The only writable table in the database, and the only place this project writes.
- * See database/migrations/009 for the permissions that make that true rather than
- * merely intended.
- */
+import { getAppPgPool, withAppPgTransaction } from '../pgDb';
 
 const LIST_QUERY = 'SELECT symbol FROM optcfg.caution_symbol ORDER BY symbol';
+const PG_LIST_QUERY = 'SELECT symbol FROM public.caution_symbol ORDER BY symbol';
 
-export async function listCautionSymbols(db: DbConfig): Promise<string[]> {
-    const pool = await getPool(db);
+export async function listCautionSymbols(target: DataTarget): Promise<string[]> {
+    if (isPgAppTarget(target)) {
+        const result = await getAppPgPool(target.pgApp).query<{ symbol: string }>(PG_LIST_QUERY);
+        return result.rows.map((row) => row.symbol);
+    }
+    const pool = await getPool(requireMssqlDb(target));
     const result = await pool.request().query<{ symbol: string }>(LIST_QUERY);
     return result.recordset.map((row) => row.symbol);
 }
@@ -22,8 +22,19 @@ export async function listCautionSymbols(db: DbConfig): Promise<string[]> {
  * The delete and the insert share a transaction, so a failure halfway through
  * cannot leave the list empty.
  */
-export async function replaceCautionSymbols(db: DbConfig, symbols: readonly string[]): Promise<string[]> {
-    const pool = await getPool(db);
+export async function replaceCautionSymbols(target: DataTarget, symbols: readonly string[]): Promise<string[]> {
+    if (isPgAppTarget(target)) {
+        await withAppPgTransaction(target.pgApp, async (client) => {
+            await client.query('DELETE FROM public.caution_symbol');
+            if (symbols.length > 0) {
+                const placeholders = symbols.map((_, index) => `($${index + 1})`).join(', ');
+                await client.query(`INSERT INTO public.caution_symbol (symbol) VALUES ${placeholders}`, [...symbols]);
+            }
+        });
+        return [...symbols].sort();
+    }
+
+    const pool = await getPool(requireMssqlDb(target));
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
     try {

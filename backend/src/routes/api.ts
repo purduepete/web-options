@@ -30,8 +30,9 @@ import {
     parseOwnedFilter,
     parseSymbolList,
 } from '@weboptions/shared';
-import type { AppConfig } from '../config';
+import type { AppConfig, DataTarget } from '../config';
 import { createHistoryRouter } from '../history/routes';
+import { createLocalFeedRouter } from './localFeed';
 import { fetchCalendar, listCalendars } from '../calendars/repository';
 import { listCautionSymbols, replaceCautionSymbols } from '../caution/repository';
 import { getSymbolDetail } from '../market/service';
@@ -81,10 +82,12 @@ async function liveUnderlyings(positions: OwnedOptionPosition[]): Promise<Record
 
 export function createApiRouter(config: AppConfig): Router {
     const router = Router();
+    const dataTarget: DataTarget = config.pgApp ? config : config.db!;
 
     // Access mode trusts the external Cloudflare Access / Tailscale boundary.
     if (config.auth?.mode !== 'access') router.use(requireApiKey(config));
     router.use('/contract-history', createHistoryRouter(config));
+    router.use('/local-feed', createLocalFeedRouter(config));
 
     router.get('/health', (_req, res) => {
         const body: HealthResponse = { status: 'ok' };
@@ -129,10 +132,10 @@ export function createApiRouter(config: AppConfig): Router {
         try {
             const weekStart = toIsoDate(monday);
             const [signalDays, hasPriorWeekData, hasNextWeekData] = await Promise.all([
-                fetchWeek(config.db, monday),
-                weekHasData(config.db, addDays(monday, -7)),
+                fetchWeek(dataTarget, monday),
+                weekHasData(dataTarget, addDays(monday, -7)),
                 // A future week is never navigable, even if it somehow had rows.
-                monday >= currentMonday ? Promise.resolve(false) : weekHasData(config.db, addDays(monday, 7)),
+                monday >= currentMonday ? Promise.resolve(false) : weekHasData(dataTarget, addDays(monday, 7)),
             ]);
 
             const body: WeekSignalsResponse = {
@@ -152,7 +155,7 @@ export function createApiRouter(config: AppConfig): Router {
 
     router.get('/earliest-week', async (_req, res, next) => {
         try {
-            const body: EarliestWeekResponse = { weekStart: await earliestWeekMonday(config.db) };
+            const body: EarliestWeekResponse = { weekStart: await earliestWeekMonday(dataTarget) };
             res.json(body);
         } catch (error) {
             next(error);
@@ -161,7 +164,7 @@ export function createApiRouter(config: AppConfig): Router {
 
     router.get('/signal-months', async (_req, res, next) => {
         try {
-            const body: SignalMonthsResponse = { months: monthsFrom(await signalDates(config.db)) };
+            const body: SignalMonthsResponse = { months: monthsFrom(await signalDates(dataTarget)) };
             res.json(body);
         } catch (error) {
             next(error);
@@ -191,13 +194,13 @@ export function createApiRouter(config: AppConfig): Router {
         const numberSource = parseNumberSource(req.query.numberSource);
 
         try {
-            const found = monthsFrom(await signalDates(config.db)).find((entry) => entry.month === month);
+            const found = monthsFrom(await signalDates(dataTarget)).find((entry) => entry.month === month);
             if (!found) {
                 res.status(404).json({ error: 'no signals for that month' });
                 return;
             }
             const span = spanOf(found);
-            const rows = await fetchRange(config.db, span.from, span.to);
+            const rows = await fetchRange(dataTarget, span.from, span.to);
             const { weeks, total } = summarizeRange(rows, found.weekStarts, {
                 symbols,
                 expiry,
@@ -230,20 +233,22 @@ export function createApiRouter(config: AppConfig): Router {
             return;
         }
         const { apiUrl, serviceKey } = config.webportfolio;
-        if (!apiUrl || !serviceKey) {
+        const requiresServiceKey = config.auth?.mode !== 'access';
+        if (!apiUrl || (requiresServiceKey && !serviceKey)) {
             res.status(503).json({ error: 'webportfolio API is not configured', code: 'webportfolio_not_configured' });
             return;
         }
 
         const url = new URL('/api/option-transactions/open-positions/realtime', apiUrl);
         if (refresh === 'true') url.searchParams.set('refresh', 'true');
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (serviceKey) {
+            headers['X-API-Key'] = serviceKey;
+        }
         let response: Response;
         try {
             response = await fetch(url, {
-                headers: {
-                    Accept: 'application/json',
-                    'X-API-Key': serviceKey,
-                },
+                headers,
                 signal: AbortSignal.timeout(90_000),
             });
         } catch {
@@ -277,7 +282,7 @@ export function createApiRouter(config: AppConfig): Router {
 
     router.get('/calendars', async (_req, res, next) => {
         try {
-            const body: CalendarsIndexResponse = { calendars: await listCalendars(config.db) };
+            const body: CalendarsIndexResponse = { calendars: await listCalendars(dataTarget) };
             res.json(body);
         } catch (error) {
             next(error);
@@ -291,7 +296,7 @@ export function createApiRouter(config: AppConfig): Router {
             return;
         }
         try {
-            const calendar = await fetchCalendar(config.db, publishDate);
+            const calendar = await fetchCalendar(dataTarget, publishDate);
             if (!calendar) {
                 res.status(404).json({ error: 'no calendar for that date' });
                 return;
@@ -304,7 +309,7 @@ export function createApiRouter(config: AppConfig): Router {
 
     router.get('/caution-symbols', async (_req, res, next) => {
         try {
-            const body: CautionSymbolsResponse = { symbols: await listCautionSymbols(config.db) };
+            const body: CautionSymbolsResponse = { symbols: await listCautionSymbols(dataTarget) };
             res.json(body);
         } catch (error) {
             next(error);
@@ -334,7 +339,7 @@ export function createApiRouter(config: AppConfig): Router {
         }
 
         try {
-            const body: CautionSymbolsResponse = { symbols: await replaceCautionSymbols(config.db, symbols) };
+            const body: CautionSymbolsResponse = { symbols: await replaceCautionSymbols(dataTarget, symbols) };
             res.json(body);
         } catch (error) {
             next(error);
@@ -368,7 +373,7 @@ export function createApiRouter(config: AppConfig): Router {
         }
 
         try {
-            const trade = await fetchSignal(config.db, { symbol, reportDate, strike, expiration });
+            const trade = await fetchSignal(dataTarget, { symbol, reportDate, strike, expiration });
             if (!trade) {
                 res.status(404).json({ error: 'signal not found' });
                 return;
@@ -409,7 +414,7 @@ export function createApiRouter(config: AppConfig): Router {
         }
 
         try {
-            const detail = await getSymbolDetail(config.db, symbol, {
+            const detail = await getSymbolDetail(dataTarget, symbol, {
                 exclude: { strike, expiration: expirationParam ?? null },
                 reportDate: reportDateParam ?? null,
             });
@@ -426,7 +431,7 @@ export function createApiRouter(config: AppConfig): Router {
 
     router.get('/vix', async (_req, res, next) => {
         try {
-            const body: VixResponse = { vix: await readVix(config.db) };
+            const body: VixResponse = { vix: await readVix(dataTarget) };
             res.json(body);
         } catch (error) {
             next(error);
@@ -435,7 +440,7 @@ export function createApiRouter(config: AppConfig): Router {
 
     router.get('/grade-settings', async (_req, res, next) => {
         try {
-            const body: GradeSettingsResponse = { settings: await readGradeSettings(config.db) };
+            const body: GradeSettingsResponse = { settings: await readGradeSettings(dataTarget) };
             res.json(body);
         } catch (error) {
             next(error);
@@ -477,7 +482,7 @@ export function createApiRouter(config: AppConfig): Router {
         }
 
         try {
-            const body: GradeSettingsResponse = { settings: await replaceGradeSettings(config.db, settings) };
+            const body: GradeSettingsResponse = { settings: await replaceGradeSettings(dataTarget, settings) };
             res.json(body);
         } catch (error) {
             next(error);

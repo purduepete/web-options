@@ -1,5 +1,6 @@
 import sql from 'mssql';
-import type { DbConfig } from './config';
+import { isPgAppTarget, requireMssqlDb, type DataTarget, type DbConfig } from './config';
+import { classifyPgError, pingAppPgDatabase } from './pgDb';
 
 let pool: sql.ConnectionPool | null = null;
 let connecting: Promise<sql.ConnectionPool> | null = null;
@@ -70,6 +71,8 @@ const UNREACHABLE = new Set(['ESOCKET', 'ETIMEOUT', 'ECONNCLOSED', 'ENOTOPEN', '
  * say which one happened instead of showing the same message for both.
  */
 export function classifyDbError(error: unknown): DbFailure | null {
+    const pgFailure = classifyPgError(error);
+    if (pgFailure) return pgFailure;
     const code = (error as { code?: unknown } | null)?.code;
     if (typeof code !== 'string') return null;
     if (code === 'ELOGIN') return 'database_login_failed';
@@ -77,11 +80,15 @@ export function classifyDbError(error: unknown): DbFailure | null {
 }
 
 /**
- * Readiness, as opposed to liveness. Reading a row from opt.api_key proves in one
- * query that the server is reachable, the login works, the schema is deployed and
- * the grants are still in place.
+ * Readiness, as opposed to liveness. Proves in one query that the active database
+ * (local PostgreSQL when `pgApp` is configured, otherwise legacy Azure SQL) is
+ * reachable, the login works, the schema is deployed and the grants are in place.
  */
-export async function pingDatabase(db: DbConfig): Promise<void> {
-    const ready = await getPool(db);
+export async function pingDatabase(target: DataTarget): Promise<void> {
+    if (isPgAppTarget(target)) {
+        await pingAppPgDatabase(target.pgApp);
+        return;
+    }
+    const ready = await getPool(requireMssqlDb(target));
     await ready.request().query('SELECT TOP 1 1 AS ok FROM opt.api_key');
 }
